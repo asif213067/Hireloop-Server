@@ -35,7 +35,68 @@ function formatTransactionCode(payment) {
     payment.stripeSessionId ||
     payment._id.toString();
   const clean = String(raw).replace(/[^a-zA-Z0-9]/g, "");
-  return `#TXN-${clean.slice(-6).toUpperCase()}`;
+  return `TXN-${clean.slice(-8).toUpperCase()}`;
+}
+
+function formatPlanLabel(payment) {
+  const interval =
+    typeof payment.billingInterval === "string"
+      ? payment.billingInterval.toLowerCase()
+      : "";
+  const rawName =
+    typeof payment.planName === "string" ? payment.planName.toLowerCase() : "";
+
+  if (interval === "yearly" || rawName.includes("yearly")) {
+    return "Pro Yearly";
+  }
+  if (interval === "monthly" || rawName.includes("monthly")) {
+    return "Pro Monthly";
+  }
+  return payment.planName || "Pro";
+}
+
+async function serializeAdminTransactions(paymentDocs) {
+  const userIds = paymentDocs
+    .map((doc) => doc.userId)
+    .filter((id) => Boolean(id));
+
+  const userDocs =
+    userIds.length > 0
+      ? await users
+          .find(
+            { _id: { $in: userIds } },
+            { projection: { name: 1, email: 1, image: 1, "company.name": 1 } },
+          )
+          .toArray()
+      : [];
+
+  const userById = new Map(userDocs.map((doc) => [doc._id.toString(), doc]));
+
+  return paymentDocs.map((doc) => {
+    const owner = doc.userId ? userById.get(doc.userId.toString()) : null;
+    const email = owner?.email || doc.customerEmail || "Unknown user";
+    const name = owner?.name || email;
+    return {
+      id: doc._id.toString(),
+      transactionId: formatTransactionCode(doc),
+      userName: name,
+      userEmail: email,
+      userImage: owner?.image ?? null,
+      companyName: owner?.company?.name || "",
+      planName: formatPlanLabel(doc),
+      paymentMethod:
+        typeof doc.paymentMethod === "string" && doc.paymentMethod.trim()
+          ? doc.paymentMethod.trim()
+          : "Stripe",
+      amountCents: typeof doc.amount === "number" ? doc.amount : 0,
+      currency: typeof doc.currency === "string" ? doc.currency : "usd",
+      status: typeof doc.status === "string" ? doc.status : "pending",
+      createdAt:
+        doc.createdAt instanceof Date
+          ? doc.createdAt.toISOString()
+          : new Date().toISOString(),
+    };
+  });
 }
 
 async function getAdminOverview(req, res) {
@@ -83,43 +144,7 @@ async function getAdminOverview(req, res) {
     payments.find({}).sort({ createdAt: -1 }).limit(5).toArray(),
   ]);
 
-  const userIds = recentPaymentDocs
-    .map((doc) => doc.userId)
-    .filter((id) => Boolean(id));
-
-  const userDocs =
-    userIds.length > 0
-      ? await users
-          .find(
-            { _id: { $in: userIds } },
-            { projection: { name: 1, email: 1, image: 1, "company.name": 1 } },
-          )
-          .toArray()
-      : [];
-
-  const userById = new Map(userDocs.map((doc) => [doc._id.toString(), doc]));
-
-  const recentTransactions = recentPaymentDocs.map((doc) => {
-    const owner = doc.userId ? userById.get(doc.userId.toString()) : null;
-    const email = owner?.email || doc.customerEmail || "Unknown user";
-    const name = owner?.name || email;
-    return {
-      id: doc._id.toString(),
-      transactionId: formatTransactionCode(doc),
-      userName: name,
-      userEmail: email,
-      userImage: owner?.image ?? null,
-      companyName: owner?.company?.name || "",
-      planName: doc.planName || "Hireloop Pro",
-      amountCents: typeof doc.amount === "number" ? doc.amount : 0,
-      currency: typeof doc.currency === "string" ? doc.currency : "usd",
-      status: typeof doc.status === "string" ? doc.status : "pending",
-      createdAt:
-        doc.createdAt instanceof Date
-          ? doc.createdAt.toISOString()
-          : new Date().toISOString(),
-    };
-  });
+  const recentTransactions = await serializeAdminTransactions(recentPaymentDocs);
 
   res.json({
     summary: {
@@ -719,6 +744,101 @@ async function getAdminCompanyDetail(req, res) {
   });
 }
 
+const paymentPlanFilterSchema = z.enum(["all", "monthly", "yearly"]).default("all");
+
+async function listAdminPayments(req, res) {
+  const parsedPlan = paymentPlanFilterSchema.safeParse(req.query.plan);
+  if (!parsedPlan.success) {
+    return res.status(400).json({ error: "Invalid plan filter" });
+  }
+
+  const parsedPage = paginationQuerySchema.safeParse(req.query);
+  if (!parsedPage.success) {
+    return res.status(400).json({ error: "Invalid pagination parameters" });
+  }
+
+  const { page, pageSize } = parsedPage.data;
+  const planFilter = parsedPlan.data;
+  const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+
+  const query = {};
+  if (planFilter === "monthly") {
+    query.$or = [
+      { billingInterval: "monthly" },
+      { planName: { $regex: "monthly", $options: "i" } },
+    ];
+  } else if (planFilter === "yearly") {
+    query.$or = [
+      { billingInterval: "yearly" },
+      { planName: { $regex: "yearly", $options: "i" } },
+    ];
+  }
+
+  const [
+    totalRevenueAgg,
+    monthlyRevenueAgg,
+    activeProUsers,
+    activeYearlyUsers,
+    filteredTotal,
+  ] = await Promise.all([
+    payments
+      .aggregate([
+        { $match: { status: "succeeded" } },
+        { $group: { _id: null, total: { $sum: "$amount" } } },
+      ])
+      .toArray(),
+    payments
+      .aggregate([
+        {
+          $match: {
+            status: "succeeded",
+            createdAt: { $gte: thirtyDaysAgo },
+          },
+        },
+        { $group: { _id: null, total: { $sum: "$amount" } } },
+      ])
+      .toArray(),
+    users.countDocuments({
+      "subscription.plan": "pro",
+      "subscription.status": "active",
+    }),
+    users.countDocuments({
+      "subscription.plan": "pro",
+      "subscription.status": "active",
+      "subscription.billingInterval": "yearly",
+    }),
+    payments.countDocuments(query),
+  ]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredTotal / pageSize));
+  const safePage = Math.min(page, totalPages);
+
+  const paymentDocs = await payments
+    .find(query)
+    .sort({ createdAt: -1 })
+    .skip((safePage - 1) * pageSize)
+    .limit(pageSize)
+    .toArray();
+
+  const transactions = await serializeAdminTransactions(paymentDocs);
+
+  res.json({
+    summary: {
+      totalRevenueCents: totalRevenueAgg[0]?.total ?? 0,
+      monthlyRevenueCents: monthlyRevenueAgg[0]?.total ?? 0,
+      activeProUsers,
+      activeYearlyUsers,
+    },
+    pagination: {
+      page: safePage,
+      pageSize,
+      totalItems: filteredTotal,
+      totalPages,
+    },
+    transactions,
+  });
+}
+
 adminRouter.get("/overview", getAdminOverview);
 adminRouter.get("/users", listAdminUsers);
 adminRouter.patch("/users/:id/role", updateAdminUserRole);
@@ -728,5 +848,6 @@ adminRouter.get("/jobs", listAdminJobs);
 adminRouter.delete("/jobs/:id", deleteAdminJob);
 adminRouter.get("/companies", listAdminCompanies);
 adminRouter.get("/companies/:id", getAdminCompanyDetail);
+adminRouter.get("/payments", listAdminPayments);
 
 export { adminRouter };
