@@ -4,6 +4,10 @@ import { z } from "zod";
 import { env } from "../env.js";
 import { isObjectId, payments, toObjectId, users } from "../db.js";
 import { requireAuth } from "../middleware/requireAuth.js";
+import {
+  createNotification,
+  notifyAdmins,
+} from "../notifications/notifications.service.js";
 import { stripe } from "./stripe.js";
 
 const paymentsRouter = Router();
@@ -198,7 +202,7 @@ async function fulfillCheckout(session, callerUserId = null) {
 
   // 2. Upgrade user document to Pro tier with exact validated dates
   if (userObjectId) {
-    await users.updateOne(
+    const ownerDoc = await users.findOneAndUpdate(
       { _id: userObjectId },
       {
         $set: {
@@ -215,9 +219,38 @@ async function fulfillCheckout(session, callerUserId = null) {
           "subscription.cancelAtPeriodEnd": cancelAtPeriodEnd,
           updatedAt: new Date(),
         },
-      }
+      },
+      { projection: { role: 1 } }
     );
+
+    const recipientRole =
+      ownerDoc?.role === "recruiter"
+        ? "recruiter"
+        : ownerDoc?.role === "admin"
+          ? "admin"
+          : "seeker";
+
+    await createNotification({
+      recipient: userObjectId,
+      recipientRole,
+      title: "Subscription activated",
+      message: `Your ${planName} subscription is now active.`,
+      type: "subscription_updated",
+      link:
+        recipientRole === "seeker"
+          ? "/dashboard/seeker/billing"
+          : `/dashboard/${recipientRole}/settings`,
+      dedupeKey: `sub-paid:${session.id}`,
+    });
   }
+
+  await notifyAdmins({
+    title: "Payment transaction received",
+    message: `${customerEmail || "A user"} subscribed to ${planName}.`,
+    type: "payment_received",
+    link: "/dashboard/admin/payments",
+    dedupeKeyPrefix: `admin-pay:${session.id}`,
+  });
 
   return { ...paymentDoc, currentPeriodStart, currentPeriodEnd };
 }

@@ -15,6 +15,7 @@ import {
   checkUsageLimit,
   incrementMonthlyUsage,
 } from "../subscription/subscription.utils.js";
+import { createNotification } from "../notifications/notifications.service.js";
 
 const applicationsRouter = Router();
 
@@ -117,6 +118,30 @@ async function applyToJob(req, res) {
     const result = await applications.insertOne(document);
     // Increment monthly counter atomically
     await incrementMonthlyUsage(req.user.id, "applications");
+
+    const appIdStr = result.insertedId.toString();
+    await Promise.all([
+      createNotification({
+        recipient: req.user.id,
+        recipientRole: "seeker",
+        title: "Application submitted",
+        message: `Your application for ${job.title} at ${job.companyName} was sent.`,
+        type: "application_submitted",
+        link: "/dashboard/seeker/applications",
+        dedupeKey: `app-submitted:${appIdStr}`,
+      }),
+      job.recruiterId
+        ? createNotification({
+            recipient: job.recruiterId,
+            recipientRole: "recruiter",
+            title: "New application received",
+            message: `${req.user.name || "A candidate"} applied for ${job.title}.`,
+            type: "new_application",
+            link: "/dashboard/recruiter/applications",
+            dedupeKey: `new-app:${appIdStr}`,
+          })
+        : Promise.resolve(),
+    ]);
 
     res.status(201).json({
       application: toApplicationResponse({

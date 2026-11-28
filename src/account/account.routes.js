@@ -5,6 +5,10 @@ import { jobs, toObjectId, users } from "../db.js";
 import { requireAuth } from "../middleware/requireAuth.js";
 import { accountLimiter } from "../middleware/accountLimiter.js";
 import { profileMutationLimiter } from "../middleware/rateLimiters.js";
+import {
+  createNotification,
+  notifyAdmins,
+} from "../notifications/notifications.service.js";
 
 const accountRouter = Router();
 
@@ -305,6 +309,12 @@ async function updateCompanyProfile(req, res) {
     return res.status(400).json({ error: message });
   }
 
+  const existingUser = await users.findOne(
+    { _id: toObjectId(req.user.id) },
+    { projection: { "company.name": 1 } }
+  );
+  const hadCompanyBefore = Boolean(existingUser?.company?.name?.trim());
+
   await users.updateOne(
     { _id: toObjectId(req.user.id) },
     {
@@ -314,6 +324,25 @@ async function updateCompanyProfile(req, res) {
       },
     }
   );
+
+  await createNotification({
+    recipient: req.user.id,
+    recipientRole: "recruiter",
+    title: hadCompanyBefore ? "Company profile updated" : "Company profile created",
+    message: `${parsed.data.name} company profile has been saved.`,
+    type: "company_updated",
+    link: "/dashboard/recruiter/settings",
+  });
+
+  if (!hadCompanyBefore) {
+    await notifyAdmins({
+      title: "New company registered",
+      message: `${parsed.data.name} registered a company profile.`,
+      type: "company_registered",
+      link: "/dashboard/admin/companies",
+      dedupeKeyPrefix: `company-reg:${req.user.id}`,
+    });
+  }
 
   res.json({
     company: parsed.data,

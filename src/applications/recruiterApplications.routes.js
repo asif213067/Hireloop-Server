@@ -4,6 +4,7 @@ import { z } from "zod";
 import { applications, isObjectId, jobs, toObjectId, users } from "../db.js";
 import { requireAuth } from "../middleware/requireAuth.js";
 import { requireRole } from "../middleware/requireRole.js";
+import { createNotification } from "../notifications/notifications.service.js";
 
 const recruiterApplicationsRouter = Router();
 
@@ -227,6 +228,35 @@ async function updateApplicationStatus(req, res) {
     { _id: appId },
     { $set: { status: parsed.data.status, updatedAt: now } }
   );
+
+  if (application.status !== parsed.data.status && application.applicantId) {
+    const nextStatus = parsed.data.status;
+    let title = "Application status updated";
+    let message = `Your application for ${application.jobTitle} at ${application.companyName} is now ${nextStatus}.`;
+
+    if (nextStatus === "shortlisted") {
+      title = "Shortlisted for a job";
+      message = `${application.companyName} shortlisted you for ${application.jobTitle}.`;
+    } else if (nextStatus === "interview") {
+      title = "Interview invitation";
+      message = `${application.companyName} invited you to interview for ${application.jobTitle}.`;
+    } else if (nextStatus === "offered") {
+      title = "Application accepted";
+      message = `Congratulations! ${application.companyName} extended an offer for ${application.jobTitle}.`;
+    } else if (nextStatus === "rejected") {
+      title = "Application update";
+      message = `Your application for ${application.jobTitle} at ${application.companyName} was not selected.`;
+    }
+
+    await createNotification({
+      recipient: application.applicantId,
+      recipientRole: "seeker",
+      title,
+      message,
+      type: `application_${nextStatus}`,
+      link: "/dashboard/seeker/applications",
+    });
+  }
 
   res.json({
     application: {

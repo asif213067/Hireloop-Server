@@ -20,6 +20,7 @@ import {
   paymentsWebhookHandler,
 } from "./src/payments/payments.routes.js";
 import { adminRouter } from "./src/admin/admin.routes.js";
+import { notificationsRouter } from "./src/notifications/notifications.routes.js";
 
 const app = express();
 const port = env.port;
@@ -101,6 +102,9 @@ app.use("/payments", paymentsRouter); // Direct caller alias
 
 // Admin console: overview metrics & management
 app.use("/api/admin", adminRouter);
+
+// Notifications: per-user notifications and unread counts
+app.use("/api/notifications", notificationsRouter);
 
 // JSON 404 for unknown routes
 app.use((req, res) => {

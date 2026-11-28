@@ -22,6 +22,9 @@ export const savedJobs = db.collection("savedJobs");
 // Audit and billing records for Stripe transactions
 export const payments = db.collection("payments");
 
+// Role-based notifications for seekers, recruiters, and admins
+export const notifications = db.collection("notifications");
+
 export async function connectToMongoDB() {
   await mongoClient.connect();
   console.log("You successfully connected to MongoDB!");
@@ -79,6 +82,17 @@ export async function ensureJobIndexes() {
   await users.createIndexes([
     { key: { "subscription.stripeCustomerId": 1 }, sparse: true },
     { key: { "subscription.stripeSubscriptionId": 1 }, sparse: true },
+  ]);
+
+  // Notifications: fast per-user listing, unread count, and idempotent event dedupe
+  await notifications.createIndexes([
+    { key: { recipient: 1, createdAt: -1 } },
+    { key: { recipient: 1, isRead: 1, createdAt: -1 } },
+    {
+      key: { recipient: 1, dedupeKey: 1 },
+      unique: true,
+      partialFilterExpression: { dedupeKey: { $type: "string" } },
+    },
   ]);
 }
 
