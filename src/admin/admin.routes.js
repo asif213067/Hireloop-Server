@@ -491,6 +491,234 @@ async function deleteAdminJob(req, res) {
   res.status(204).send();
 }
 
+const companyStatusFilterSchema = z.enum(["all", "active", "suspended"]).default("all");
+
+function escapeRegex(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+async function listAdminCompanies(req, res) {
+  const parsedStatus = companyStatusFilterSchema.safeParse(req.query.status);
+  if (!parsedStatus.success) {
+    return res.status(400).json({ error: "Invalid status filter" });
+  }
+
+  const parsedPage = paginationQuerySchema.safeParse(req.query);
+  if (!parsedPage.success) {
+    return res.status(400).json({ error: "Invalid pagination parameters" });
+  }
+
+  const { page, pageSize } = parsedPage.data;
+  const statusFilter = parsedStatus.data;
+  const industryFilter =
+    typeof req.query.industry === "string" && req.query.industry.trim() !== ""
+      ? req.query.industry.trim()
+      : "all";
+  const search =
+    typeof req.query.q === "string" ? req.query.q.trim().slice(0, 100) : "";
+
+  const baseCompanyFilter = {
+    "company.name": { $exists: true, $ne: "" },
+  };
+  const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+
+  const query = { ...baseCompanyFilter };
+  if (statusFilter === "active") {
+    query.suspended = { $ne: true };
+  } else if (statusFilter === "suspended") {
+    query.suspended = true;
+  }
+  if (industryFilter !== "all") {
+    query["company.industry"] = industryFilter;
+  }
+  if (search) {
+    const regex = { $regex: escapeRegex(search), $options: "i" };
+    query.$or = [
+      { "company.name": regex },
+      { "company.location": regex },
+      { name: regex },
+      { email: regex },
+    ];
+  }
+
+  const [
+    totalCompanies,
+    activeCompanies,
+    recentlyAdded,
+    companyOwnerIds,
+    filteredTotal,
+  ] = await Promise.all([
+    users.countDocuments(baseCompanyFilter),
+    users.countDocuments({ ...baseCompanyFilter, suspended: { $ne: true } }),
+    users.countDocuments({
+      ...baseCompanyFilter,
+      createdAt: { $gte: thirtyDaysAgo },
+    }),
+    users.distinct("_id", baseCompanyFilter),
+    users.countDocuments(query),
+  ]);
+
+  const companiesWithJobsList =
+    companyOwnerIds.length > 0
+      ? await jobs.distinct("recruiterId", {
+          recruiterId: { $in: companyOwnerIds },
+        })
+      : [];
+
+  const totalPages = Math.max(1, Math.ceil(filteredTotal / pageSize));
+  const safePage = Math.min(page, totalPages);
+
+  const ownerDocs = await users
+    .find(query, {
+      projection: {
+        name: 1,
+        email: 1,
+        image: 1,
+        suspended: 1,
+        createdAt: 1,
+        company: 1,
+      },
+    })
+    .sort({ createdAt: -1 })
+    .skip((safePage - 1) * pageSize)
+    .limit(pageSize)
+    .toArray();
+
+  const pageOwnerIds = ownerDocs.map((doc) => doc._id);
+  const jobCounts =
+    pageOwnerIds.length > 0
+      ? await jobs
+          .aggregate([
+            { $match: { recruiterId: { $in: pageOwnerIds } } },
+            { $group: { _id: "$recruiterId", count: { $sum: 1 } } },
+          ])
+          .toArray()
+      : [];
+
+  const jobsCountByOwner = new Map(
+    jobCounts.map((row) => [row._id.toString(), row.count]),
+  );
+
+  const companies = ownerDocs.map((doc) => ({
+    id: doc._id.toString(),
+    name: doc.company?.name || "",
+    logo: doc.company?.logo || "",
+    industry: doc.company?.industry || "",
+    size: doc.company?.size || "",
+    location: doc.company?.location || "",
+    website: doc.company?.website || "",
+    description: doc.company?.description || "",
+    ownerName: doc.name || "Recruiter",
+    ownerEmail: doc.email || "",
+    ownerImage: doc.image ?? null,
+    suspended: Boolean(doc.suspended),
+    jobsCount: jobsCountByOwner.get(doc._id.toString()) ?? 0,
+    createdAt:
+      doc.createdAt instanceof Date
+        ? doc.createdAt.toISOString()
+        : new Date().toISOString(),
+  }));
+
+  res.json({
+    summary: {
+      totalCompanies,
+      activeCompanies,
+      companiesWithJobs: companiesWithJobsList.length,
+      recentlyAdded,
+    },
+    pagination: {
+      page: safePage,
+      pageSize,
+      totalItems: filteredTotal,
+      totalPages,
+    },
+    companies,
+  });
+}
+
+async function getAdminCompanyDetail(req, res) {
+  if (!isObjectId(req.params.id)) {
+    return res.status(404).json({ error: "Company not found" });
+  }
+
+  const ownerId = toObjectId(req.params.id);
+  const doc = await users.findOne(
+    { _id: ownerId, "company.name": { $exists: true, $ne: "" } },
+    {
+      projection: {
+        name: 1,
+        email: 1,
+        image: 1,
+        suspended: 1,
+        createdAt: 1,
+        company: 1,
+      },
+    },
+  );
+  if (!doc) {
+    return res.status(404).json({ error: "Company not found" });
+  }
+
+  const todayUtc = startOfTodayUtc();
+  const jobDocs = await jobs
+    .find(
+      { recruiterId: ownerId },
+      {
+        projection: {
+          title: 1,
+          category: 1,
+          jobType: 1,
+          isRemote: 1,
+          status: 1,
+          deadline: 1,
+          createdAt: 1,
+        },
+      },
+    )
+    .sort({ createdAt: -1 })
+    .limit(50)
+    .toArray();
+
+  res.json({
+    company: {
+      id: doc._id.toString(),
+      name: doc.company?.name || "",
+      logo: doc.company?.logo || "",
+      industry: doc.company?.industry || "",
+      size: doc.company?.size || "",
+      location: doc.company?.location || "",
+      website: doc.company?.website || "",
+      description: doc.company?.description || "",
+      ownerName: doc.name || "Recruiter",
+      ownerEmail: doc.email || "",
+      ownerImage: doc.image ?? null,
+      suspended: Boolean(doc.suspended),
+      jobsCount: jobDocs.length,
+      createdAt:
+        doc.createdAt instanceof Date
+          ? doc.createdAt.toISOString()
+          : new Date().toISOString(),
+    },
+    jobs: jobDocs.map((job) => ({
+      id: job._id.toString(),
+      title: job.title,
+      category: job.category,
+      jobType: job.jobType,
+      isRemote: Boolean(job.isRemote),
+      status:
+        job.status === "published" &&
+        job.deadline instanceof Date &&
+        job.deadline >= todayUtc
+          ? "active"
+          : "closed",
+      createdAt:
+        job.createdAt instanceof Date
+          ? job.createdAt.toISOString()
+          : new Date().toISOString(),
+    })),
+  });
+}
+
 adminRouter.get("/overview", getAdminOverview);
 adminRouter.get("/users", listAdminUsers);
 adminRouter.patch("/users/:id/role", updateAdminUserRole);
@@ -498,5 +726,7 @@ adminRouter.patch("/users/:id/status", updateAdminUserStatus);
 adminRouter.delete("/users/:id", deleteAdminUser);
 adminRouter.get("/jobs", listAdminJobs);
 adminRouter.delete("/jobs/:id", deleteAdminJob);
+adminRouter.get("/companies", listAdminCompanies);
+adminRouter.get("/companies/:id", getAdminCompanyDetail);
 
 export { adminRouter };
