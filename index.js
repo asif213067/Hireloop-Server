@@ -19,6 +19,7 @@ import {
   paymentsRouter,
   paymentsWebhookHandler,
 } from "./src/payments/payments.routes.js";
+import { adminRouter } from "./src/admin/admin.routes.js";
 
 const app = express();
 const port = env.port;
@@ -97,6 +98,9 @@ app.use("/api/saved-jobs", savedJobsRouter);
 // Payments & subscriptions: verification, billing history
 app.use("/api/payments", paymentsRouter);
 app.use("/payments", paymentsRouter); // Direct caller alias
+
+// Admin console: overview metrics & management
+app.use("/api/admin", adminRouter);
 
 // JSON 404 for unknown routes
 app.use((req, res) => {
