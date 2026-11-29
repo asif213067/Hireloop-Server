@@ -1,163 +1,336 @@
-# HireLoop Server
+# HireLoop — Backend API Server
 
-The Express 5 + MongoDB REST API powering **HireLoop**. Handles job management, applications, saved jobs, user/company profiles, Stripe billing & webhooks, role-based notifications, and admin management.
+[![Node.js](https://img.shields.io/badge/Node.js-18%2B-green?style=flat&logo=node.js)](https://nodejs.org/)
+[![Express](https://img.shields.io/badge/Express-5.3.0-lightgrey?style=flat&logo=express)](https://expressjs.com/)
+[![MongoDB](https://img.shields.io/badge/MongoDB-7.8.0-brightgreen?style=flat&logo=mongodb)](https://www.mongodb.com/)
+[![JWT](https://img.shields.io/badge/JWT-jose_EdDSA-black?style=flat&logo=json-web-tokens)](https://jwt.io/)
+[![Stripe](https://img.shields.io/badge/Stripe-23.2.0-blue?style=flat&logo=stripe)](https://stripe.com/)
 
-> **Frontend Repository / Directory:** See [HireLoop Client README](../hireloop-client/README.md) for the Next.js App Router client documentation.
-
----
-
-## Tech Stack
-
-- **Runtime & Framework:** Node.js (ESM), Express `5.3.0`
-- **Database:** MongoDB (`mongodb ^7.8.0`)
-- **Auth Verification:** `jose` (`^6.2.17`) verifying Better Auth EdDSA JWTs against remote JWKS
-- **Validation:** `zod` (`^4.6.7`)
-- **Security & Rate Limiting:** `helmet`, `cors`, `express-rate-limit`
-- **Payments:** `stripe` (`^23.2.0`)
-- **Config:** `dotenv` (`^18.0.9`)
+The **HireLoop Backend API Server** is a RESTful service built with Express 5, the native MongoDB driver, Zod validation, and `jose` JWKS verification. It powers job management, applications, saved jobs, seeker/company profiles, Stripe billing & webhooks, role-based notifications, and admin governance for HireLoop.
 
 ---
 
-## Architecture & Security
+## Project Links
 
-- **Authentication (`src/middleware/requireAuth.js`):** Verifies `Authorization: Bearer <jwt>` against Better Auth's JWKS endpoint (`BETTER_AUTH_URL/api/auth/jwks`), loads the user record from MongoDB, blocks suspended accounts (`403 Account suspended`), and attaches `req.user`.
-- **Authorization (`src/middleware/requireRole.js`):** Enforces role access (`seeker`, `recruiter`, `admin`) from the database-backed `req.user.role`.
-- **Rate Limiting:** Global IP limiter (`globalLimiter`) plus route-specific limiters (`accountLimiter`, `profileMutationLimiter`, `perUserJobLimiter`, `perUserJobMutationLimiter`, `applyLimiter`, `saveLimiter`, `publicLimiter`).
-- **Validation & Error Handling:** Zod strict schemas on request bodies/queries, JSON content-type checks (`415`), honeypot bot checks, and a centralized error handler that omits stack traces in responses.
-- **Database Indexes (`src/db.js`):** Startup index creation for `jobs` (text search + browsing), `applications` (unique `(jobId, applicantId)`), `savedJobs` (unique `(applicantId, jobId)`), `payments` (unique sparse `stripeSessionId`), `users` (Stripe IDs), and `notifications` (`(recipient, createdAt)`, `(recipient, isRead, createdAt)`, unique partial `(recipient, dedupeKey)`).
+- **Live Site:** [HireLoop](https://hireloop-by-asif.vercel.app/)
+- **Client Repository:** [HireLoop Client](https://github.com/asif213067/Hireloop-Client)
 
 ---
 
-## Folder Structure
+## Table of Contents
+
+- [Architecture & Design Overview](#architecture--design-overview)
+- [Key Features](#key-features)
+- [Technology Stack](#technology-stack)
+- [Project Directory Structure](#project-directory-structure)
+- [Installation & Setup](#installation--setup)
+- [Environment Variables](#environment-variables)
+- [Available Scripts](#available-scripts)
+- [API Reference](#api-reference)
+  - [Public Routes (`/api/public`)](#public-routes-apipublic)
+  - [Account & Profile (`/api/account`)](#account--profile-apiaccount)
+  - [Recruiter Jobs (`/api/jobs`)](#recruiter-jobs-apijobs)
+  - [Applications (`/api/applications` & `/api/recruiter/applications`)](#applications-apiapplications--apirecruiterapplications)
+  - [Saved Jobs (`/api/saved-jobs`)](#saved-jobs-apisaved-jobs)
+  - [Notifications (`/api/notifications`)](#notifications-apinotifications)
+  - [Payments & Stripe (`/api/payments`)](#payments--stripe-apipayments)
+  - [Admin Console (`/api/admin`)](#admin-console-apiadmin)
+- [Database Schema & Indexes](#database-schema--indexes)
+- [Security & Access Control (RBAC)](#security--access-control-rbac)
+- [Deployment](#deployment)
+- [Troubleshooting](#troubleshooting)
+- [Author](#author)
+
+---
+
+## Architecture & Design Overview
+
+HireLoop uses a decoupled client-server architecture:
+
+```mermaid
+flowchart LR
+    Client["HireLoop Next.js Client<br>(Better Auth & UI)"] <-->|REST API + Bearer EdDSA JWT| Server["HireLoop Express Server<br>(Port 5000)"]
+    Server <-->|MongoDB Native Driver| DB[(MongoDB Atlas / Local)]
+    Server <-->|Checkout & Webhooks| Stripe["Stripe Payment Gateway"]
+```
+
+- **Next.js Client (`http://localhost:3000`)** handles UI rendering, Better Auth registration/login, and EdDSA JWT issuance.
+- **Express Server (`http://localhost:5000`)** verifies JWTs against Better Auth's remote JWKS endpoint (`BETTER_AUTH_URL/api/auth/jwks`), loads the live user record from MongoDB, enforces RBAC and subscription limits, and executes all business logic.
+
+---
+
+## Key Features
+
+1. **Better Auth JWKS Verification & Live DB RBAC:** Every protected request verifies an EdDSA Bearer JWT via `jose` and loads the user's current `role`, `suspended` status, and `subscription` from MongoDB.
+2. **Company Profile Guard for Job Posting:** Recruiters must complete required company details (`name`, `industry`, `size`, `location`) before creating jobs (`403 Company profile required`).
+3. **Tier-Based Usage Limits:**
+   - **Free Plan:** Limited monthly job postings and applications (`src/subscription/subscription.utils.js`).
+   - **Pro Plan (Monthly / Yearly):** Unlimited job postings and applications.
+4. **Role-Matched Public Job Discovery:**
+   - `/api/public/jobs` supports weighted text search, location/remote/type/date filters, sorting, and pagination.
+   - `/api/public/jobs/latest` prioritizes up to 6 newest jobs matching a seeker's headline and skills, filling any remaining slots with the newest overall jobs.
+   - `/api/public/jobs/:id` returns job details joined with the recruiter's company profile.
+5. **Application Lifecycle & Notifications:**
+   - Seekers apply and withdraw; recruiters filter applicants and update statuses (`applied`, `reviewing`, `shortlisted`, `interview`, `offered`, `rejected`).
+   - Automatic, deduplicated notifications are created on application submission, status updates, company registration, payments, and user signup.
+6. **Stripe Checkout & Webhook Fulfillment:**
+   - Raw-body webhook handler (`/api/payments/webhook`) verifies Stripe signatures and idempotently records payments and upgrades subscriptions.
+7. **Admin Governance APIs:**
+   - Real-time platform overview (with 5 latest transactions), user role/suspension/deletion management, company directory & details, job moderation, and paginated payments filtering (`all`, `monthly`, `yearly`).
+8. **Automated Startup Index Initialization:**
+   - `ensureJobIndexes()` in `src/db.js` initializes indexes for `jobs`, `applications`, `savedJobs`, `payments`, `users`, and `notifications` on server boot.
+
+---
+
+## Technology Stack
+
+| Dependency | Version | Purpose |
+| :--- | :--- | :--- |
+| **Node.js** | `>= 18.0.0` | Server JavaScript runtime (ESM) |
+| **Express** | `^5.3.0` | Web framework, routing, and middleware |
+| **MongoDB** | `^7.8.0` | Official native MongoDB driver |
+| **jose** | `^6.2.17` | Remote JWKS & EdDSA JWT verification |
+| **zod** | `^4.6.7` | Strict request payload & query validation |
+| **stripe** | `^23.2.0` | Checkout sessions, webhooks, and subscription management |
+| **helmet** | `^8.3.0` | Security HTTP headers |
+| **cors** | `^2.8.6` | Origin-allowlist CORS middleware |
+| **express-rate-limit** | `^8.7.4` | Global and route-level rate limiting |
+| **dotenv** | `^18.0.9` | Environment variable loading |
+
+---
+
+## Project Directory Structure
 
 ```text
 hireloop-server/
-├── index.js                         # Express app bootstrap, CORS, Helmet, webhook & router mounting
-├── src/
-│   ├── db.js                        # MongoDB client, collections, indexes, ObjectId helpers
-│   ├── env.js                       # Fail-fast environment validation & config export
-│   ├── account/
-│   │   └── account.routes.js        # Profile GET/PUT, role switching, company profile validation
-│   ├── admin/
-│   │   └── admin.routes.js          # Admin overview, users, jobs, companies, and payments endpoints
-│   ├── applications/
-│   │   ├── applications.routes.js   # Seeker apply, withdraw, list, check, summary
-│   │   └── recruiterApplications.routes.js # Recruiter applicant list, status updates, summary
-│   ├── jobs/
-│   │   ├── jobs.routes.js           # Recruiter job CRUD (enforces complete company profile & plan limits)
-│   │   └── jobs.validation.js       # Zod schemas and allowed job categories/types/frequencies
-│   ├── middleware/                  # requireAuth, requireRole, and rate limiters
-│   ├── notifications/
-│   │   ├── notifications.routes.js  # Per-user notifications API
-│   │   └── notifications.service.js # Deduplicated notification & admin alert helpers
-│   ├── payments/
-│   │   ├── payments.routes.js       # Stripe checkout, verify, webhook, billing history, cancel/reactivate
-│   │   └── stripe.js                # Stripe SDK initialization
-│   ├── public/
-│   │   ├── publicJobs.routes.js     # Public job search, latest/matched jobs, job details + company info
-│   │   └── publicProfiles.routes.js # Public read-only seeker profiles
-│   ├── saved-jobs/
-│   │   └── saved-jobs.routes.js     # Save, unsave, list, and saved-IDs endpoints
-│   └── subscription/
-│       └── subscription.utils.js    # Free/Pro usage limits and monthly usage counters
-├── .env.example                     # Safe environment variable template
-└── package.json
+├── index.js                              # Express bootstrap, Helmet, CORS, raw webhook, limiters & routes
+├── package.json                          # Server dependencies and scripts
+├── .env.example                          # Safe environment variable template
+└── src/
+    ├── db.js                             # MongoDB connection, collections, and ensureJobIndexes()
+    ├── env.js                            # Fail-fast environment validation & config export
+    ├── account/
+    │   └── account.routes.js             # Profile GET/PUT, company profile, role switching
+    ├── admin/
+    │   └── admin.routes.js               # Admin overview, users, jobs, companies, payments endpoints
+    ├── applications/
+    │   ├── applications.routes.js        # Seeker apply, withdraw, list, check, summary
+    │   └── recruiterApplications.routes.js # Recruiter applicant list, status updates, summary
+    ├── jobs/
+    │   ├── jobs.routes.js                # Recruiter job CRUD & company/plan checks
+    │   └── jobs.validation.js            # Zod schemas and allowed categories/types/frequencies
+    ├── middleware/                       # requireAuth, requireRole, global & per-route rate limiters
+    ├── notifications/
+    │   ├── notifications.routes.js       # Per-user notifications CRUD & unread count
+    │   └── notifications.service.js      # Deduplicated notification & admin alert helpers
+    ├── payments/
+    │   ├── payments.routes.js            # Stripe checkout, verify, webhook, history, cancel/reactivate
+    │   └── stripe.js                     # Stripe SDK initialization
+    ├── public/
+    │   ├── publicJobs.routes.js          # Public search, latest/matched jobs, job details + company
+    │   └── publicProfiles.routes.js      # Public read-only seeker profiles
+    ├── saved-jobs/
+    │   └── saved-jobs.routes.js          # Save, unsave, list, and saved-IDs endpoints
+    └── subscription/
+        └── subscription.utils.js         # Free/Pro limits and monthly usage tracking
 ```
 
 ---
 
-## API Routes Overview
+## Installation & Setup
 
-### Public Routes (IP rate-limited, no login required)
-- `GET /api/public/jobs` — Search, filter, sort, and paginate open jobs
-- `GET /api/public/jobs/latest` — Latest 6 open jobs (with optional `headline` & `skills` keyword prioritization)
-- `GET /api/public/jobs/:id` — Public job details joined with recruiter `company` info
-- `GET /api/public/profiles/:id` — Public read-only seeker profile
+### Prerequisites
+- **Node.js:** v18.0.0 or higher
+- **MongoDB:** MongoDB Atlas URI or local MongoDB instance
+- **HireLoop Client:** Running for Better Auth JWKS verification (`BETTER_AUTH_URL`)
 
-### Account & Profile (`/api/account`, authenticated)
-- `GET /api/account/profile` — Fetch authenticated user's personal, professional, and company profile
-- `PUT /api/account/profile/personal` — Update name, phone, city, country
-- `PUT /api/account/profile/professional` — Update headline, bio, skills, experience, education, projects, languages, links
-- `PUT /api/account/profile/company` — Update recruiter company profile (notifies admins on first creation)
-- `PUT /api/account/role` — Switch between `seeker` and `recruiter`
+### 1. Navigate & Install Dependencies
+```bash
+cd hireloop-server
+npm install
+```
 
-### Recruiter Jobs (`/api/jobs`, recruiter only)
-- `GET /api/jobs/mine` — List recruiter's posted jobs with applicant counts
-- `GET /api/jobs/:id` — Get single owned job
-- `POST /api/jobs` — Create job (requires complete company profile; enforces Free plan monthly limit)
-- `PUT /api/jobs/:id` — Update owned job
-- `DELETE /api/jobs/:id` — Delete owned job and clean up saved-job entries
+### 2. Configure Environment Variables
+Copy `.env.example` to `.env` and fill in your values:
+```ini
+CLIENT_URL=http://localhost:3000
+BETTER_AUTH_URL=http://localhost:3000
+PORT=5000
+TRUST_PROXY=
 
-### Applications & Saved Jobs
-- `POST /api/applications` — Seeker applies to a job (enforces Free plan limit; notifies seeker & recruiter)
-- `GET /api/applications` — Seeker's applications (`active` / `archived`, paginated)
-- `GET /api/applications/summary` — Seeker dashboard stats and recent activity
-- `GET /api/applications/check/:jobId` — Check if seeker already applied
-- `PATCH /api/applications/:id/withdraw` — Withdraw application
-- `GET /api/recruiter/applications` — Recruiter's applicants across jobs with filters & stats
-- `GET /api/recruiter/applications/summary` — Recruiter dashboard stats & recent applicants
-- `PATCH /api/recruiter/applications/:id/status` — Update candidate status (notifies seeker)
-- `GET /api/saved-jobs`, `GET /api/saved-jobs/ids`, `POST /api/saved-jobs`, `DELETE /api/saved-jobs/:jobId`
+MONGODB_CLIENT=your_mongodb_connection_uri_here
+MONGODB_NAME=hireloopDB
 
-### Notifications (`/api/notifications`, authenticated)
-- `GET /api/notifications` — Paginated notifications & unread count for `req.user.id`
-- `GET /api/notifications/unread-count` — Unread notification count
-- `PATCH /api/notifications/:id/read` — Mark a notification read
-- `PATCH /api/notifications/read-all` — Mark all notifications read
-- `DELETE /api/notifications/:id` — Delete a notification
+STRIPE_SECRET_KEY=sk_test_your_stripe_secret_key
+STRIPE_WEBHOOK_SECRET=whsec_your_webhook_signing_secret
+STRIPE_PRICE_SEEKER=price_your_seeker_plan_id
+STRIPE_PRICE_RECRUITER=price_your_recruiter_plan_id
+```
 
-### Payments & Stripe (`/api/payments`)
-- `POST /api/payments/webhook` — Raw-body Stripe webhook (`express.raw`) for signature verification
-- `POST /api/payments/create-checkout-session`, `POST /api/payments/verify-session`, `GET /api/payments/history`, `POST /api/payments/cancel`, `POST /api/payments/reactivate`
-
-### Admin (`/api/admin`, admin only)
-- `GET /api/admin/overview` — Platform stats, 30-day growth, and 5 most recent transactions
-- `GET /api/admin/users`, `PATCH /api/admin/users/:id/role`, `PATCH /api/admin/users/:id/status`, `DELETE /api/admin/users/:id`
-- `GET /api/admin/jobs`, `DELETE /api/admin/jobs/:id`
-- `GET /api/admin/companies`, `GET /api/admin/companies/:id`
-- `GET /api/admin/payments` — Revenue metrics, `all|monthly|yearly` plan filters, and paginated transactions
+### 3. Start the Server
+```bash
+npm run dev
+```
+The API server will listen at `http://localhost:5000`.
 
 ---
 
 ## Environment Variables
 
-`src/env.js` validates required variables at startup and exits if any are missing. Copy `.env.example` to `.env` (never commit `.env`):
-
-| Variable | Required | Description |
-| --- | --- | --- |
-| `CLIENT_URL` | Yes | Comma-separated allowed CORS origins (e.g., `http://localhost:3000`) |
-| `BETTER_AUTH_URL` | Yes | Base URL of the client running Better Auth (used for JWT `iss`/`aud` and JWKS URL) |
-| `PORT` | Yes | Integer port for Express to listen on (e.g., `5000`) |
-| `TRUST_PROXY` | Optional | Express `trust proxy` setting (`true`, `1`, hop count, `loopback`, `linklocal`, `uniquelocal`) |
-| `MONGODB_CLIENT` | Yes | MongoDB connection URI |
-| `MONGODB_NAME` | Yes | MongoDB database name |
-| `STRIPE_SECRET_KEY` | Optional | Stripe secret API key for checkout & subscription management |
-| `STRIPE_WEBHOOK_SECRET` | Optional | Stripe webhook signing secret for `/api/payments/webhook` |
-| `STRIPE_PRICE_SEEKER` | Optional | Stripe Price ID for Seeker Pro plan |
-| `STRIPE_PRICE_RECRUITER` | Optional | Stripe Price ID for Recruiter Pro plan |
+| Variable | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `CLIENT_URL` | **Yes** | — | Comma-separated allowed CORS origins |
+| `BETTER_AUTH_URL` | **Yes** | — | Client base URL serving `/api/auth/jwks` and JWT `iss`/`aud` |
+| `PORT` | **Yes** | — | Integer port for Express |
+| `TRUST_PROXY` | Optional | `undefined` | Express `trust proxy` setting (`true`, `1`, hop count, etc.) |
+| `MONGODB_CLIENT` | **Yes** | — | MongoDB connection string |
+| `MONGODB_NAME` | **Yes** | — | MongoDB database name |
+| `STRIPE_SECRET_KEY` | Optional | `""` | Stripe secret API key |
+| `STRIPE_WEBHOOK_SECRET` | Optional | `""` | Stripe webhook signing secret |
+| `STRIPE_PRICE_SEEKER` | Optional | `""` | Stripe Price ID for Seeker Pro plan |
+| `STRIPE_PRICE_RECRUITER` | Optional | `""` | Stripe Price ID for Recruiter Pro plan |
 
 ---
 
-## Getting Started
+## Available Scripts
 
-1. **Install dependencies:**
-   ```bash
-   npm install
-   ```
+| Command | Description |
+| :--- | :--- |
+| `npm run dev` | Start development server with `nodemon index.js` |
+| `npm start` | Start production server with `node index.js` |
 
-2. **Configure environment:**
-   Create `.env` from `.env.example` and configure MongoDB, `CLIENT_URL`, and `BETTER_AUTH_URL`.
+---
 
-3. **Run in development or production:**
-   ```bash
-   npm run dev     # Starts nodemon index.js
-   npm start       # Starts node index.js
-   ```
+## API Reference
+
+### Public Routes (`/api/public`)
+| Method | Endpoint | Access | Description |
+| :--- | :--- | :---: | :--- |
+| `GET` | `/api/public/jobs` | Public | Search, filter, sort, and paginate open jobs |
+| `GET` | `/api/public/jobs/latest` | Public | Latest 6 open jobs (prioritized by optional `headline` & `skills`) |
+| `GET` | `/api/public/jobs/:id` | Public | Job details joined with recruiter company info |
+| `GET` | `/api/public/profiles/:id` | Public | Public read-only seeker profile |
+
+### Account & Profile (`/api/account`)
+| Method | Endpoint | Access | Description |
+| :--- | :--- | :---: | :--- |
+| `GET` | `/api/account/profile` | Authenticated | Fetch personal, professional, and company profile |
+| `PUT` | `/api/account/profile/personal` | Authenticated | Update name, phone, city, country |
+| `PUT` | `/api/account/profile/professional` | Authenticated | Update headline, bio, skills, experience, education, projects, languages, links |
+| `PUT` | `/api/account/profile/company` | Recruiter | Update company profile (notifies admins on first creation) |
+| `PUT` | `/api/account/role` | Authenticated | Switch between `seeker` and `recruiter` |
+
+### Recruiter Jobs (`/api/jobs`)
+| Method | Endpoint | Access | Description |
+| :--- | :--- | :---: | :--- |
+| `GET` | `/api/jobs/mine` | Recruiter | List recruiter's posted jobs with applicant counts |
+| `GET` | `/api/jobs/:id` | Recruiter | Get a single owned job |
+| `POST` | `/api/jobs` | Recruiter | Create job (requires complete company profile & plan quota) |
+| `PUT` | `/api/jobs/:id` | Recruiter | Update owned job |
+| `DELETE` | `/api/jobs/:id` | Recruiter | Delete owned job and clean up `savedJobs` |
+
+### Applications (`/api/applications` & `/api/recruiter/applications`)
+| Method | Endpoint | Access | Description |
+| :--- | :--- | :---: | :--- |
+| `POST` | `/api/applications` | Seeker | Apply to an open job (enforces Free limit; notifies seeker & recruiter) |
+| `GET` | `/api/applications` | Seeker | List seeker's applications (`active` / `archived`, paginated) |
+| `GET` | `/api/applications/summary` | Seeker | Seeker dashboard stats and recent activity |
+| `GET` | `/api/applications/check/:jobId` | Seeker | Check if already applied |
+| `PATCH` | `/api/applications/:id/withdraw` | Seeker | Withdraw application |
+| `GET` | `/api/recruiter/applications` | Recruiter | List applicants across owned jobs with filters & stats |
+| `GET` | `/api/recruiter/applications/summary` | Recruiter | Recruiter dashboard stats & recent 5 applicants |
+| `PATCH` | `/api/recruiter/applications/:id/status` | Recruiter | Update candidate status (notifies seeker) |
+
+### Saved Jobs (`/api/saved-jobs`)
+| Method | Endpoint | Access | Description |
+| :--- | :--- | :---: | :--- |
+| `GET` | `/api/saved-jobs` | Seeker | Paginated saved jobs |
+| `GET` | `/api/saved-jobs/ids` | Seeker | Array of saved job IDs |
+| `POST` | `/api/saved-jobs` | Seeker | Save a job |
+| `DELETE` | `/api/saved-jobs/:jobId` | Seeker | Remove a saved job |
+
+### Notifications (`/api/notifications`)
+| Method | Endpoint | Access | Description |
+| :--- | :--- | :---: | :--- |
+| `GET` | `/api/notifications` | Authenticated | Paginated notifications & unread count for `req.user.id` |
+| `GET` | `/api/notifications/unread-count` | Authenticated | Unread notification count |
+| `PATCH` | `/api/notifications/:id/read` | Authenticated | Mark one notification as read |
+| `PATCH` | `/api/notifications/read-all` | Authenticated | Mark all notifications as read |
+| `DELETE` | `/api/notifications/:id` | Authenticated | Delete a notification |
+
+### Payments & Stripe (`/api/payments`)
+| Method | Endpoint | Access | Description |
+| :--- | :--- | :---: | :--- |
+| `POST` | `/api/payments/webhook` | Stripe | Raw-body Stripe webhook (`express.raw`) |
+| `POST` | `/api/payments/create-checkout-session` | Authenticated | Create Stripe Checkout session |
+| `POST` | `/api/payments/verify-session` | Authenticated | Verify completed checkout session |
+| `GET` | `/api/payments/history` | Authenticated | Subscription status & payment history |
+| `POST` | `/api/payments/cancel` | Authenticated | Cancel subscription renewal |
+| `POST` | `/api/payments/reactivate` | Authenticated | Reactivate pending-cancellation subscription |
+
+### Admin Console (`/api/admin`)
+| Method | Endpoint | Access | Description |
+| :--- | :--- | :---: | :--- |
+| `GET` | `/api/admin/overview` | Admin | Platform counts, 30-day deltas, and 5 latest transactions |
+| `GET` | `/api/admin/users` | Admin | Paginated users (`15`/page) with role filter |
+| `PATCH` | `/api/admin/users/:id/role` | Admin | Switch non-admin user between `seeker` and `recruiter` |
+| `PATCH` | `/api/admin/users/:id/status` | Admin | Suspend or activate non-admin user |
+| `DELETE` | `/api/admin/users/:id` | Admin | Delete non-admin user |
+| `GET` | `/api/admin/jobs` | Admin | Paginated jobs (`15`/page) with status/category filters & stats |
+| `DELETE` | `/api/admin/jobs/:id` | Admin | Delete job and related `savedJobs` |
+| `GET` | `/api/admin/companies` | Admin | Paginated companies (`15`/page) with search, status, and industry filters |
+| `GET` | `/api/admin/companies/:id` | Admin | Full company profile, owner info, and job listings |
+| `GET` | `/api/admin/payments` | Admin | Revenue stats & paginated transactions (`all\|monthly\|yearly`) |
+
+---
+
+## Database Schema & Indexes
+
+| Collection | Purpose | Key Fields |
+| :--- | :--- | :--- |
+| `user` | Better Auth users & profiles | `name`, `email`, `role`, `suspended`, `company`, `profile`, `subscription`, `usage` |
+| `jobs` | Job postings | `title`, `companyName`, `category`, `jobType`, `isRemote`, `deadline`, `recruiterId`, `status` |
+| `applications` | Job applications | `jobId`, `applicantId`, `status`, `jobTitle`, `companyName`, `createdAt` |
+| `savedJobs` | Saved job bookmarks | `applicantId`, `jobId`, `createdAt` |
+| `payments` | Stripe transaction records | `userId`, `stripeSessionId`, `amount`, `planName`, `billingInterval`, `status` |
+| `notifications` | Role-based notifications | `recipient`, `recipientRole`, `title`, `message`, `type`, `link`, `isRead`, `dedupeKey` |
+
+---
+
+## Security & Access Control (RBAC)
+
+1. **JWKS Verification + Live DB Check:** `requireAuth` validates EdDSA JWTs against Better Auth's JWKS and verifies the user exists and is not `suspended` (`403 Account suspended`).
+2. **CORS Allowlist & Security Headers:** Helmet + strict origin allowlist from `CLIENT_URL` with `credentials: false`.
+3. **Rate Limiting & Payload Validation:** Global and per-route rate limiters, `20kb` JSON body limit, `415` content-type checks, and strict Zod validation.
+4. **Raw Stripe Webhook Verification:** `/api/payments/webhook` is mounted with `express.raw({ type: "application/json" })` before `express.json()`.
 
 ---
 
 ## Deployment
 
-- Ensure `NODE_ENV=production`, `TRUST_PROXY` (e.g., `1` behind a reverse proxy like Render/Railway/Nginx), `CLIENT_URL`, `BETTER_AUTH_URL`, and Stripe webhook secrets are configured.
-- Mount `/api/payments/webhook` in Stripe Dashboard pointing to `https://your-server-domain/api/payments/webhook`.
-- Start the server with `npm start`.
+1. Set `NODE_ENV=production` and configure all required environment variables (`CLIENT_URL`, `BETTER_AUTH_URL`, `PORT`, `TRUST_PROXY`, `MONGODB_CLIENT`, `MONGODB_NAME`, Stripe keys).
+2. Point your Stripe webhook to `https://your-server-domain/api/payments/webhook`.
+3. Start the server with `npm start`.
+
+---
+
+## Troubleshooting
+
+### 1. `Missing required env vars` on startup
+- **Cause:** `src/env.js` fails fast if `MONGODB_CLIENT`, `MONGODB_NAME`, `BETTER_AUTH_URL`, `CLIENT_URL`, or `PORT` is missing.
+- **Solution:** Verify `.env` exists in `hireloop-server` with all 5 required keys set.
+
+### 2. `401 Unauthorized` from protected endpoints
+- **Cause:** `BETTER_AUTH_URL` does not match the client's Better Auth URL, so JWKS/issuer verification fails.
+- **Solution:** Align `BETTER_AUTH_URL` across `hireloop-client/.env` and `hireloop-server/.env`.
+
+---
+
+## Author
+
+**Asif Hosen**  
+Full-Stack Developer
+
+- Website: https://asif-hosen.vercel.app/
+- GitHub: https://github.com/asif213067
+- LinkedIn: https://www.linkedin.com/in/asif-hosen/
