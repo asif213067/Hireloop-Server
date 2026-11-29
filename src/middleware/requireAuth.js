@@ -36,10 +36,13 @@ export async function requireAuth(req, res, next) {
 
   const user = await users.findOne(
     { _id: toObjectId(payload.sub) },
-    { projection: { name: 1, email: 1, role: 1, subscription: 1, usage: 1 } }
+    { projection: { name: 1, email: 1, role: 1, suspended: 1, subscription: 1, usage: 1 } }
   );
   if (!user) {
     return res.status(401).json({ error: "Unauthorized" });
+  }
+  if (user.suspended === true) {
+    return res.status(403).json({ error: "Account suspended" });
   }
 
   // Only exact known roles keep their power; anything else is a seeker
