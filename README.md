@@ -13,6 +13,7 @@ The **HireLoop Backend API Server** is a RESTful service built with Express 5, t
 ## Project Links
 
 - **Live Site:** [HireLoop](https://hireloop-by-asif.vercel.app/)
+- **Live Server:** [HireLoop Server](https://hireloop-server-xvrh.onrender.com)
 - **Client Repository:** [HireLoop Client](https://github.com/asif213067/Hireloop-Client)
 
 ---
